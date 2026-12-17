@@ -13,9 +13,29 @@ sisyphus.chain.extract).
 plain Paragraph — it just has page_content built from multiple sources and
 the union of their labels.
 """
+import re
 from typing import Iterable, Optional
 
 from langchain_core.documents import Document
+
+
+_BOILERPLATE_HEADING_RE = re.compile(
+    r"\b("
+    r"references?|bibliography|acknowledg(?:e)?ments?|funding(?:\s+information)?|"
+    r"author\s+contributions?|conflicts?\s+of\s+interest|competing\s+interests?|"
+    r"declaration\s+of\s+(?:competing\s+interest|interest)|ethics\s+statement|"
+    r"data\s+availability|supplementary\s+(?:materials?|information|data)|"
+    r"notes?\s+and\s+references?|associated\s+content"
+    r")\b",
+    re.I,
+)
+
+
+def _is_boilerplate_section(sub_titles: str) -> bool:
+    """Return True if a heading belongs to non-experimental boilerplate sections."""
+    if not sub_titles:
+        return False
+    return bool(_BOILERPLATE_HEADING_RE.search(sub_titles))
 
 
 # ── Rendering helpers ─────────────────────────────────────────────────────────
@@ -24,33 +44,92 @@ from langchain_core.documents import Document
 # no upward dependency on utils.helper_functions — the previous arrangement
 # created an import cycle when label.py / paragraph.py loaded first.
 
-def render_docs(docs, title: str, tables_prefix: str = 'Tables:') -> str:
-    """Render a list of Paragraph/Document objects into a paper-like string.
-
-    Body paragraphs come first (deduplicated, ordered by id); tables are
-    appended at the end to give the LLM a stable layout.
-    """
-    tables = [doc for doc in docs if doc.metadata['sub_titles'] == 'table']
-    paras = reorder_paras([doc for doc in docs if doc.metadata['sub_titles'] != 'table'])
-
+def _render_body_paras(paras) -> list[str]:
     previous_titles: list[str] = []
-    scratch_pad = [title]
+    chunks: list[str] = []
     for para in paras:
         if not para.page_content:
             continue
-        sub_titles = para.metadata['sub_titles'].split('/')
-        title_to_write = [t for t in sub_titles if t not in previous_titles]
+        sub_titles = (para.metadata.get('sub_titles') or '').split('/')
+        title_to_write = [t for t in sub_titles if t and t not in previous_titles]
         previous_titles = sub_titles
         rendered_text = '\n'.join(title_to_write + [para.page_content])
         if title_to_write:
             rendered_text = '\n' + rendered_text
-        scratch_pad.append(rendered_text)
+        chunks.append(rendered_text)
+    return chunks
 
+
+def render_docs(
+    docs,
+    title: str,
+    tables_prefix: str = 'Tables:',
+    *,
+    max_chars: Optional[int] = None,
+    preserve_tables: bool = True,
+    exclude_boilerplate: bool = False,
+) -> str:
+    """Render a list of Paragraph/Document objects into a paper-like string.
+
+    Body paragraphs come first (deduplicated, ordered by id); tables are
+    appended at the end to give the LLM a stable layout. When ``max_chars``
+    is set with ``preserve_tables=True``, title + Abstract + all tables keep
+    their full budget while only excess body paragraphs are trimmed.
+    """
+    filtered = [
+        doc for doc in docs
+        if not (exclude_boilerplate and _is_boilerplate_section(doc.metadata.get('sub_titles', '')))
+    ]
+    tables = [doc for doc in filtered if doc.metadata.get('sub_titles') == 'table']
+    paras = reorder_paras([doc for doc in filtered if doc.metadata.get('sub_titles') != 'table'])
+
+    table_chunks: list[str] = []
     if tables:
-        scratch_pad.append(tables_prefix)
-    for table in tables:
-        scratch_pad.append('\n' + table.page_content)
-    return '\n'.join(scratch_pad)
+        table_chunks.append(tables_prefix)
+        for table in tables:
+            table_chunks.append('\n' + table.page_content)
+    tables_block = '\n'.join(table_chunks)
+
+    if max_chars is None or not preserve_tables:
+        body_chunks = _render_body_paras(paras)
+        rendered = '\n'.join([title] + body_chunks + ([tables_block] if tables_block else []))
+        if max_chars is not None and len(rendered) > max_chars:
+            return rendered[:max_chars]
+        return rendered
+
+    abstract_paras = [p for p in paras if p.metadata.get('sub_titles') == 'Abstract']
+    other_paras = [p for p in paras if p.metadata.get('sub_titles') != 'Abstract']
+    abstract_chunks = _render_body_paras(abstract_paras)
+    other_chunks = _render_body_paras(other_paras)
+
+    head_block = '\n'.join([title] + abstract_chunks)
+    fixed_len = len(head_block) + (len(tables_block) + (1 if head_block else 0) if tables_block else 0)
+    sep_for_first_body = 1 if head_block else 0
+    remaining = max(0, max_chars - fixed_len - sep_for_first_body)
+
+    kept_body: list[str] = []
+    used = 0
+    for chunk in other_chunks:
+        needed = len(chunk) + (1 if kept_body else 0)
+        if used + needed <= remaining:
+            kept_body.append(chunk)
+            used += needed
+        else:
+            avail = remaining - used - (1 if kept_body else 0)
+            marker = '\n...[body truncated to preserve tables]'
+            if avail > len(marker) + 80:
+                kept_body.append(chunk[: avail - len(marker)] + marker)
+            break
+
+    parts = [head_block] if head_block else []
+    if kept_body:
+        parts.extend(kept_body)
+    if tables_block:
+        parts.append(tables_block)
+    rendered = '\n'.join(parts)
+    if len(rendered) <= max_chars:
+        return rendered
+    return rendered[:max_chars]
 
 
 def reorder_paras(paras):
@@ -147,6 +226,9 @@ class Paragraph:
         table_prefix: str = 'Tables:',
         extra_metadata: Optional[dict] = None,
         inherit_labels: bool = True,
+        max_chars: Optional[int] = None,
+        preserve_tables: bool = True,
+        exclude_boilerplate: bool = False,
     ) -> 'Paragraph':
         """Concatenate several paragraphs into one rich-context Paragraph.
 
@@ -167,7 +249,14 @@ class Paragraph:
             meta.update(extra_metadata)
 
         actual_title = title if title is not None else meta.get('title', '')
-        page_content = render_docs(paragraphs, actual_title, table_prefix)
+        page_content = render_docs(
+            paragraphs,
+            actual_title,
+            table_prefix,
+            max_chars=max_chars,
+            preserve_tables=preserve_tables,
+            exclude_boilerplate=exclude_boilerplate,
+        )
         merged = cls(Document(page_content, metadata=meta))
 
         if inherit_labels:

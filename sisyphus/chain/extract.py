@@ -70,7 +70,7 @@ def _wrap_for_llm(schema):
             __base__=BaseModel,
             records=(list[inner], ...),
         )
-        wrapped.model_config = ConfigDict(extra='forbid')
+        wrapped.model_config = ConfigDict(extra='ignore')
         return wrapped, True
     return schema, False
 
@@ -170,6 +170,13 @@ class Extractor:
     # None = auto-detect ('json_schema' for OpenAI, 'json_mode' for DeepSeek).
     # Valid values: 'json_schema', 'json_mode', 'function_calling'.
     structured_output_method: Optional[str] = None
+    # Context / budget / resilience options for merged extraction.
+    include_abstract: bool = False
+    include_tables: bool = False
+    exclude_boilerplate: bool = False
+    max_chars: Optional[int] = None
+    preserve_tables: bool = True
+    max_retries: int = 2
 
     # ── Override hooks ────────────────────────────────────────────────────────
 
@@ -228,11 +235,38 @@ class Extractor:
             if p not in targeted and (
                 set(self.context_properties).intersection(p.labels)
                 or ('synthesis' in self.context_properties and p.is_synthesis)
+                or (self.include_abstract and p.is_abstract)
+                or (self.include_tables and p.is_table)
             )
         ]
         title = paragraphs[0].metadata.get('title', '') if paragraphs else ''
-        merged = Paragraph.merge(targeted + context, title=title)
+        merged = Paragraph.merge(
+            targeted + context,
+            title=title,
+            max_chars=self.max_chars,
+            preserve_tables=self.preserve_tables,
+            exclude_boilerplate=self.exclude_boilerplate,
+        )
         return [merged]
+
+    def _invoke_structured(self, schema: Any, prompt: ChatPromptTemplate, prompt_vars: dict) -> list:
+        """Invoke structured output with retries on None/transient failures."""
+        llm_schema, was_list = _wrap_for_llm(schema)
+        method = _resolve_structured_method(self.model, self.structured_output_method)
+        chain = prompt | self.model.with_structured_output(
+            schema=llm_schema, method=method
+        )
+        vars_to_send = _ensure_json_keyword(prompt_vars) if method == 'json_mode' else prompt_vars
+        last_exc: Optional[Exception] = None
+        for _ in range(max(1, self.max_retries)):
+            try:
+                result = chain.invoke(vars_to_send)
+                if result is None:
+                    raise ValueError('structured output returned None')
+                return _unwrap_result(result, was_list)
+            except Exception as exc:
+                last_exc = exc
+        raise RuntimeError(f'{type(self).__name__}: structured extraction failed after {max(1, self.max_retries)} attempts: {last_exc}') from last_exc
 
     def extract_one(self, paragraph: Paragraph) -> list:
         schema = self.build_schema(paragraph)
@@ -246,19 +280,11 @@ class Extractor:
                 f'{type(self).__name__}: both `prompt` and `model` must be set'
             )
 
-        llm_schema, was_list = _wrap_for_llm(schema)
-        method = _resolve_structured_method(self.model, self.structured_output_method)
-        chain = self.prompt | self.model.with_structured_output(
-            schema=llm_schema, method=method
-        )
         prompt_vars = {
             'text': paragraph.page_content,
             **self.build_prompt_vars(paragraph),
         }
-        if method == 'json_mode':
-            prompt_vars = _ensure_json_keyword(prompt_vars)
-        result = chain.invoke(prompt_vars)
-        return _unwrap_result(result, was_list)
+        return self._invoke_structured(schema, self.prompt, prompt_vars)
 
     def dry_run(self, text: str, **prompt_vars) -> list:
         """Run this extractor against a raw string — no DB, no history.
